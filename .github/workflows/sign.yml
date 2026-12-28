@@ -1,0 +1,54 @@
+# Signs a new version of Jackal and puts it out: run it with the tag of a draft release. Without a tag it only makes the key.
+# The private key is worked out from the secret JACKAL_KEY_TEXT, which GitHub shows to nobody, and never leaves this job. key.pem is its public half.
+# Everything in a release is locked before it gets here, so this job can't read it either. It signs the locked list.
+name: Put out a version
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the draft release, for example v1.5
+        required: false
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Work out the key
+        env:
+          TEXT: ${{ secrets.JACKAL_KEY_TEXT }}
+        run: |
+          umask 077
+          python3 - <<'P'
+          import base64, hashlib, os, sys, zlib
+          t = os.environ['TEXT'].strip().encode()
+          if not t: sys.exit('There is no secret called JACKAL_KEY_TEXT yet.')
+          if len(t) < 50 or len(set(t)) < 8 or len(zlib.compress(t, 9)) < 32: sys.exit('The text in the secret is too short or too regular. Use 60 or more random letters and numbers.')
+          k = hashlib.scrypt(t, salt=b'jackal-update-key', n=1 << 17, r=8, p=1, maxmem=1 << 28, dklen=32)
+          open(os.environ['RUNNER_TEMP'] + '/key.pem', 'w').write('-----BEGIN PRIVATE KEY-----\n' + base64.b64encode(bytes.fromhex('302e020100300506032b657004220420') + k).decode() + '\n-----END PRIVATE KEY-----\n')
+          P
+          openssl pkey -in "$RUNNER_TEMP/key.pem" -pubout -out "$RUNNER_TEMP/public.pem"
+      - name: Put the public half here, the first time
+        run: |
+          if [ -f key.pem ]; then cmp key.pem "$RUNNER_TEMP/public.pem" || { echo "The secret was changed: it no longer belongs to key.pem, which the cards trust."; exit 1; }; exit 0; fi
+          cp "$RUNNER_TEMP/public.pem" key.pem; chmod 644 key.pem; git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add key.pem; git commit -m "Add the public half of the key"; git push
+      - name: Sign the list and publish
+        if: inputs.tag != ''
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"; gh release download "$TAG" --pattern list
+          openssl pkeyutl -sign -inkey key.pem -rawin -in list -out sig
+          { printf 'jackal-update-1 page %s\n' "$(base64 -w0 sig)"; cat list; } > latest
+          gh release upload "$TAG" latest --clobber
+          gh release delete-asset "$TAG" list --yes
+          gh release edit "$TAG" --draft=false --latest
+      - name: Forget the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/key.pem"
