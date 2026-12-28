@@ -43,11 +43,13 @@ jobs:
         if: inputs.tag != ''
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP"; gh release download "$TAG" --pattern list
+          cd "$RUNNER_TEMP"; F=$(gh release view "$TAG" --json assets --jq '[.assets[].name | select(test("list"))] | if length == 1 then .[0] else "" end')
+          [ -n "$F" ] || { echo "The draft $TAG needs exactly one file with list in its name."; exit 1; }
+          gh release download "$TAG" --pattern "$F" --output list
           openssl pkeyutl -sign -inkey key.pem -rawin -in list -out sig
           { printf 'jackal-update-1 page %s\n' "$(base64 -w0 sig)"; cat list; } > latest
           gh release upload "$TAG" latest --clobber
-          gh release delete-asset "$TAG" list --yes
+          gh release delete-asset "$TAG" "$F" --yes
           gh release edit "$TAG" --draft=false --latest
       - name: Forget the key
         if: always()
